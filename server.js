@@ -301,7 +301,7 @@ app.get("/diag", async (req, res) => {
     try { out.nvidia = { ok: true, reply: await generateWithNvidia(chat) }; }
     catch (e) { out.nvidia = { ok: false, error: String(e.message).slice(0, 300) }; }
   }
-  out.image = { nvidia_flux: !!NVIDIA_KEY && !NVIDIA_KEY_LOOKS_FAKE };
+  out.image = { nvidia_flux: !!NVIDIA_KEY && !NVIDIA_KEY_LOOKS_FAKE, gemini_key_set: !!GEMINI_KEY, gemini_model: GEMINI_IMAGE_MODEL };
   res.json(out);
 });
 
@@ -435,6 +435,36 @@ function timedFetch(url, opts, ms) {
   return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(timer));
 }
 
+// ---------------------- GEMINI image (photo edit + fallback generation) ----------------------
+// NVIDIA's hosted Kontext accepts ONLY its 3 built-in sample photos ("data:image/png;example_id,0..2"), so real photo
+// editing uses Google Gemini image (Nano Banana). Free key: https://aistudio.google.com/apikey  -> Render env GEMINI_API_KEY
+const GEMINI_KEY = (process.env.GEMINI_API_KEY || "").trim();
+const GEMINI_IMAGE_MODEL = (process.env.GEMINI_IMAGE_MODEL || "gemini-2.5-flash-image").trim();
+
+async function geminiImage(prompt, imageDataUrl) {
+  const parts = [{ text: prompt }];
+  if (imageDataUrl) {
+    const m = String(imageDataUrl).match(/^data:(image\/[a-z+.-]+);base64,(.*)$/is);
+    if (!m) throw new Error("Photo format not supported (send JPG or PNG).");
+    parts.push({ inline_data: { mime_type: m[1], data: m[2] } });
+  }
+  const r = await timedFetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_IMAGE_MODEL}:generateContent`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_KEY },
+    body: JSON.stringify({ contents: [{ parts }], generationConfig: { responseModalities: ["IMAGE", "TEXT"] } })
+  }, 120000);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j?.error?.message ? `Photo service: ${j.error.message}` : `Photo service error ${r.status}`);
+  const cand = j?.candidates?.[0];
+  const ps = cand?.content?.parts || [];
+  const img = ps.map((p) => p.inlineData || p.inline_data).find((x) => x && x.data);
+  if (!img) {
+    const why = j?.promptFeedback?.blockReason || cand?.finishReason || (ps.find((p) => p.text)?.text || "").slice(0, 120) || "no image returned";
+    throw new Error(`Image nahi bani: ${why}`);
+  }
+  return `data:${img.mimeType || img.mime_type || "image/png"};base64,${img.data}`;
+}
+
 // short text job (prompt rewriting): small token budget so the big model never runs for minutes
 async function quickText(chat) {
   if (NVIDIA_KEY && !NVIDIA_KEY_LOOKS_FAKE) return (await streamNvidia(chat, { think: false, maxTokens: 300 })).reply;
@@ -522,6 +552,11 @@ app.post("/image", async (req, res) => {
       steps: 4
     }, 90000);
     const { b64 } = pickImage(j);
+    if ((!r.ok || !b64) && GEMINI_KEY) {
+      console.error("NVIDIA IMAGE ERROR (trying Gemini):", r.status, JSON.stringify(j).slice(0, 300));
+      try { return res.json({ engine: "VaeonAI Image", image: await geminiImage(en) }); }
+      catch (e) { console.error("GEMINI IMAGE ERROR:", e.message); }
+    }
     if (!r.ok || !b64) {
       console.error("NVIDIA IMAGE ERROR:", r.status, JSON.stringify(j).slice(0, 300));
       return res.status(502).json({ error: String(j?.detail || j?.error?.message || j?.message || j?.title || `Image failed (NVIDIA ${r.status}): ${JSON.stringify(j).slice(0, 140)}`).slice(0, 220) });
@@ -558,8 +593,9 @@ async function englishEditInstruction(raw) {
 // longer version of them, keep yours instead.
 app.post("/image-edit", async (req, res) => {
   try {
-    if (!NVIDIA_KEY || NVIDIA_KEY_LOOKS_FAKE) return res.status(501).json({ error: "no image edit provider configured" });
-
+    if (!GEMINI_KEY) {
+      return res.status(501).json({ error: "Photo edit abhi set nahi hai. Server par image-edit key daalni hai (owner ke liye: Render Environment mein GEMINI_API_KEY)." });
+    }
     const ip = String(req.headers["x-forwarded-for"] || req.ip || "x").split(",")[0].trim();
     if (imgLimited(ip)) return res.status(429).json({ error: "Too many images, try again later." });
 
@@ -569,37 +605,12 @@ app.post("/image-edit", async (req, res) => {
     if (!image || typeof image !== "string" || !image.startsWith("data:image/")) return res.status(400).json({ error: "Photo is required." });
 
     const instruction = await englishEditInstruction(prompt.slice(0, 600));
-    // NVIDIA is picky about how the photo is labelled; try a few spellings if it answers 422 about the image
-    const m = image.match(/^data:image\/[a-z+.-]+;base64,(.*)$/is);
-    const raw = m ? m[1] : "";
-    const variants = [image, `data:image/png;base64,${raw}`, `data:image/jpeg;base64,${raw}`, `data:image/jpg;base64,${raw}`, raw]
-      .filter((v, k, a) => v && a.indexOf(v) === k);
-    let r, j;
-    for (const img of variants) {
-      ({ r, j } = await nvidiaImageCall(IMG_KONTEXT_URL, {
-        prompt: instruction,
-        image: img,
-        aspect_ratio: "match_input_image",
-        steps: 30,
-        cfg_scale: 3.5
-      }, 150000));
-      if (r.ok || r.status !== 422 || !/image|example_id|base64/i.test(JSON.stringify(j))) break;
-      console.warn("NVIDIA EDIT 422 with this image format, trying next:", JSON.stringify(j).slice(0, 160));
-    }
-    const { b64, reason } = pickImage(j);
-    if (!r.ok || !b64) {
-      console.error("NVIDIA EDIT ERROR:", r.status, JSON.stringify(j).slice(0, 300));
-      const msg = reason && reason !== "SUCCESS" ? "Photo edit blocked by the safety filter. Try a different photo or instruction."
-        : r.status === 413 || r.status === 422 ? "Photo rejected by NVIDIA (" + r.status + "): " + String(j?.detail || j?.error?.message || j?.message || "size/format").slice(0, 120)
-        : j?.detail || j?.error?.message || j?.message || j?.title || `Photo edit failed (NVIDIA ${r.status}): ${JSON.stringify(j).slice(0, 140)}`;
-      return res.status(502).json({ error: String(msg).slice(0, 220) });
-    }
-    const url = String(b64).startsWith("data:") ? b64 : `data:image/jpeg;base64,${b64}`;
-    return res.json({ engine: "Flux Kontext (NVIDIA)", image: url });
+    const out = await geminiImage(`${instruction}\nEdit the attached photo exactly as asked and keep the person, face and everything not mentioned unchanged. Return the edited image.`, image);
+    return res.json({ engine: "VaeonAI Photo Edit", image: out });
   } catch (error) {
-    console.error("IMAGE EDIT ERROR:", error);
+    console.error("IMAGE EDIT ERROR:", error.message);
     const slow = /ETIMEDOUT|ECONN|ENOTFOUND|timed out|timeout|abort/i.test(String(error?.message) + String(error?.code));
-    return res.status(slow ? 504 : 500).json({ error: slow ? "NVIDIA ka photo-edit server jawab nahi de raha (timeout). Thodi der baad dobara try karo." : "Photo edit failed." });
+    return res.status(slow ? 504 : 502).json({ error: slow ? "Photo server jawab nahi de raha (timeout). Thodi der baad dobara try karo." : String(error.message || "Photo edit failed.").slice(0, 220) });
   }
 });
 
