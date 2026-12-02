@@ -301,7 +301,7 @@ app.get("/diag", async (req, res) => {
     try { out.nvidia = { ok: true, reply: await generateWithNvidia(chat) }; }
     catch (e) { out.nvidia = { ok: false, error: String(e.message).slice(0, 300) }; }
   }
-  out.image = { nvidia_flux: !!NVIDIA_KEY && !NVIDIA_KEY_LOOKS_FAKE, gemini_key_set: !!GEMINI_KEY, gemini_model: GEMINI_IMAGE_MODEL };
+  out.image = { nvidia_flux: !!NVIDIA_KEY && !NVIDIA_KEY_LOOKS_FAKE, gemini_key_set: !!GEMINI_KEY, cloudflare_set: !!(CF_ACCOUNT_ID && CF_API_TOKEN), gemini_model: GEMINI_IMAGE_MODEL };
   res.json(out);
 });
 
@@ -465,6 +465,39 @@ async function geminiImage(prompt, imageDataUrl) {
   return `data:${img.mimeType || img.mime_type || "image/png"};base64,${img.data}`;
 }
 
+// ---------------------- CLOUDFLARE Workers AI (free: ~10,000 Neurons/day) ----------------------
+const CF_ACCOUNT_ID = (process.env.CF_ACCOUNT_ID || "").trim();
+const CF_API_TOKEN = (process.env.CF_API_TOKEN || "").trim();
+const CF_MODELS = [
+  { name: "Cloudflare FLUX schnell", id: "@cf/black-forest-labs/flux-1-schnell", body: (p) => ({ prompt: p, steps: 6 }) },
+  { name: "Cloudflare SDXL Lightning", id: "@cf/bytedance/stable-diffusion-xl-lightning", body: (p) => ({ prompt: p, num_steps: 4 }) }
+];
+async function cloudflareImage(prompt) {
+  let last = "Cloudflare image failed";
+  for (const m of CF_MODELS) {
+    try {
+      const r = await timedFetch(`https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/ai/run/${m.id}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${CF_API_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify(m.body(prompt.slice(0, 1500)))
+      }, 70000);
+      const type = String(r.headers.get("content-type") || "");
+      if (r.ok && type.startsWith("image/")) {                       // SDXL answers with the raw picture
+        return `data:${type.split(";")[0]};base64,${Buffer.from(await r.arrayBuffer()).toString("base64")}`;
+      }
+      const j = await r.json().catch(() => ({}));
+      const b64 = j?.result?.image || j?.image;
+      if (r.ok && b64) return String(b64).startsWith("data:") ? b64 : `data:image/jpeg;base64,${b64}`;
+      last = `${m.name}: ${r.status} ${JSON.stringify(j?.errors || j).slice(0, 160)}`;
+      console.error("CLOUDFLARE IMAGE ERROR:", last);
+    } catch (e) {
+      last = `${m.name}: ${e.message}`;
+      console.error("CLOUDFLARE IMAGE EXCEPTION:", last);
+    }
+  }
+  throw new Error(last);
+}
+
 // short text job (prompt rewriting): small token budget so the big model never runs for minutes
 async function quickText(chat) {
   if (NVIDIA_KEY && !NVIDIA_KEY_LOOKS_FAKE) return (await streamNvidia(chat, { think: false, maxTokens: 300 })).reply;
@@ -533,7 +566,7 @@ async function englishImagePrompt(raw) {
 app.post("/image", async (req, res) => {
   try {
     const nvidiaOk = !!NVIDIA_KEY && !NVIDIA_KEY_LOOKS_FAKE;
-    if (!nvidiaOk) return res.status(501).json({ error: "no image provider configured" });
+    if (!nvidiaOk && !(CF_ACCOUNT_ID && CF_API_TOKEN)) return res.status(501).json({ error: "no image provider configured" });
 
     const ip = String(req.headers["x-forwarded-for"] || req.ip || "x").split(",")[0].trim();
     if (imgLimited(ip)) return res.status(429).json({ error: "Too many images, try again later." });
@@ -557,7 +590,7 @@ app.post("/image", async (req, res) => {
       { name: "SDXL", url: base + "stabilityai/stable-diffusion-xl", body: { text_prompts: [{ text: P, weight: 1 }], sampler: "K_DPM_2_ANCESTRAL", steps: 25, cfg_scale: 5 } }
     ];
     const tried = [];
-    for (const m of MODELS) {
+    for (const m of (nvidiaOk ? MODELS : [])) {
       try {
         let body = { ...m.body }, r, j;
         for (let fix = 0; fix < 4; fix++) {            // NVIDIA says which extra fields it does not allow -> drop them and retry
@@ -577,11 +610,15 @@ app.post("/image", async (req, res) => {
         tried.push(`${m.name}: ${e.message}`); console.error("NVIDIA IMAGE EXCEPTION:", m.name, e.message);
       }
     }
+    if (CF_ACCOUNT_ID && CF_API_TOKEN) {
+      try { const img = await cloudflareImage(en); console.log("IMAGE OK with Cloudflare"); return res.json({ engine: "VaeonAI Image", image: img }); }
+      catch (e) { tried.push(e.message); }
+    }
     if (GEMINI_KEY) {
       try { return res.json({ engine: "VaeonAI Image", image: await geminiImage(en) }); }
       catch (e) { console.error("GEMINI IMAGE ERROR:", e.message); }
     }
-    return res.status(502).json({ error: ("Koi bhi free image model abhi nahi chala. " + (tried[0] || "")).slice(0, 220) });
+    return res.status(502).json({ error: ("Koi bhi free image model abhi nahi chala. " + (tried[tried.length - 1] || "")).slice(0, 220) });
   } catch (error) {
     console.error("IMAGE ERROR:", error);
     const slow = /ETIMEDOUT|ECONN|ENOTFOUND|timed out|timeout|abort/i.test(String(error?.message) + String(error?.code));
