@@ -55,7 +55,8 @@ app.get("/", (req, res) => {
     model: VAEON_MODEL,
     engine: VAEON_ENGINE_URL,
     engine_set: ENGINE_SET,
-    nvidia_key_set: !!NVIDIA_KEY
+    nvidia_key_set: !!NVIDIA_KEY,
+    hf_token_set: !!HF_TOKEN
   });
 });
 
@@ -301,7 +302,7 @@ app.get("/diag", async (req, res) => {
     try { out.nvidia = { ok: true, reply: await generateWithNvidia(chat) }; }
     catch (e) { out.nvidia = { ok: false, error: String(e.message).slice(0, 300) }; }
   }
-  out.image = { nvidia_flux: !!NVIDIA_KEY && !NVIDIA_KEY_LOOKS_FAKE, gemini_key_set: !!GEMINI_KEY, cloudflare_set: !!(CF_ACCOUNT_ID && CF_API_TOKEN), gemini_model: GEMINI_IMAGE_MODEL };
+  out.image = { huggingface_token_set: !!HF_TOKEN, models: HF_MODELS, photo_edit_gemini_key_set: !!GEMINI_KEY };
   res.json(out);
 });
 
@@ -417,9 +418,13 @@ app.get("/v1/models", (req, res) => {
   res.json({ object: "list", data: [{ id: VAEON_MODEL, object: "model", owned_by: "VaeonAI" }] });
 });
 
-// ================= IMAGE =================
-// NVIDIA_API_KEY set -> FLUX.1 schnell on build.nvidia.com (free tier). No other image provider.
-const IMG_NVIDIA_URL = "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-schnell";
+// ================= IMAGE (Hugging Face - free) =================
+// Render env: HF_TOKEN = hf_xxxxxxxx  (free token: https://huggingface.co/settings/tokens, "Make calls to Inference Providers")
+const HF_TOKEN = (process.env.HF_TOKEN || process.env.HUGGINGFACE_TOKEN || "").trim();
+const HF_MODELS = (process.env.HF_IMAGE_MODELS || "black-forest-labs/FLUX.1-schnell,stabilityai/stable-diffusion-xl-base-1.0")
+  .split(",").map((x) => x.trim()).filter(Boolean);
+const HF_BASE = "https://router.huggingface.co/hf-inference/models/";
+
 const imgHits = new Map();   // tiny per-IP limiter so nobody burns your quota
 function imgLimited(ip) {
   const now = Date.now(), win = 3600e3, max = Number(process.env.IMAGE_PER_HOUR || 60);
@@ -434,10 +439,37 @@ function timedFetch(url, opts, ms) {
   const timer = setTimeout(() => ctrl.abort(), ms);
   return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(timer));
 }
+const sleep = (ms) => new Promise((x) => setTimeout(x, ms));
 
-// ---------------------- GEMINI image (photo edit + fallback generation) ----------------------
-// NVIDIA's hosted Kontext accepts ONLY its 3 built-in sample photos ("data:image/png;example_id,0..2"), so real photo
-// editing uses Google Gemini image (Nano Banana). Free key: https://aistudio.google.com/apikey  -> Render env GEMINI_API_KEY
+async function hfImage(model, prompt, W, H) {
+  const fast = /schnell|turbo|lightning/i.test(model);
+  const body = {
+    inputs: prompt,
+    parameters: { width: W, height: H, num_inference_steps: fast ? 4 : 25 }
+  };
+  let last = "Hugging Face image failed";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const r = await timedFetch(HF_BASE + model, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${HF_TOKEN}`, "Content-Type": "application/json", Accept: "image/png" },
+      body: JSON.stringify(body)
+    }, 90000);
+    const type = String(r.headers.get("content-type") || "");
+    if (r.ok && type.startsWith("image/")) {
+      return `data:${type.split(";")[0]};base64,${Buffer.from(await r.arrayBuffer()).toString("base64")}`;
+    }
+    const j = await r.json().catch(() => ({}));
+    const msg = typeof j?.error === "string" ? j.error : j?.error?.message || j?.message || "";
+    last = `${model}: ${r.status} ${msg}`.slice(0, 200);
+    if (r.status === 401 || r.status === 403) throw new Error("Hugging Face token galat hai ya permission nahi hai (HF_TOKEN check karo).");
+    if (r.status === 503 && attempt === 0) { await sleep(Math.min(20000, (Number(j?.estimated_time) || 8) * 1000)); continue; }  // model is loading
+    break;
+  }
+  throw new Error(last);
+}
+
+// ---------------------- GEMINI image (used ONLY for photo edit) ----------------------
+// Free key: https://aistudio.google.com/apikey  -> Render env GEMINI_API_KEY
 const GEMINI_KEY = (process.env.GEMINI_API_KEY || "").trim();
 const GEMINI_IMAGE_MODEL = (process.env.GEMINI_IMAGE_MODEL || "gemini-2.5-flash-image").trim();
 
@@ -465,86 +497,10 @@ async function geminiImage(prompt, imageDataUrl) {
   return `data:${img.mimeType || img.mime_type || "image/png"};base64,${img.data}`;
 }
 
-// ---------------------- CLOUDFLARE Workers AI (free: ~10,000 Neurons/day) ----------------------
-const CF_ACCOUNT_ID = (process.env.CF_ACCOUNT_ID || "").trim();
-const CF_API_TOKEN = (process.env.CF_API_TOKEN || "").trim();
-const CF_MODELS = [
-  { name: "Cloudflare FLUX schnell", id: "@cf/black-forest-labs/flux-1-schnell", body: (p) => ({ prompt: p, steps: 6 }) },
-  { name: "Cloudflare SDXL Lightning", id: "@cf/bytedance/stable-diffusion-xl-lightning", body: (p) => ({ prompt: p, num_steps: 4 }) }
-];
-async function cloudflareImage(prompt) {
-  let last = "Cloudflare image failed";
-  for (const m of CF_MODELS) {
-    try {
-      const r = await timedFetch(`https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/ai/run/${m.id}`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${CF_API_TOKEN}`, "Content-Type": "application/json" },
-        body: JSON.stringify(m.body(prompt.slice(0, 1500)))
-      }, 70000);
-      const type = String(r.headers.get("content-type") || "");
-      if (r.ok && type.startsWith("image/")) {                       // SDXL answers with the raw picture
-        return `data:${type.split(";")[0]};base64,${Buffer.from(await r.arrayBuffer()).toString("base64")}`;
-      }
-      const j = await r.json().catch(() => ({}));
-      const b64 = j?.result?.image || j?.image;
-      if (r.ok && b64) return String(b64).startsWith("data:") ? b64 : `data:image/jpeg;base64,${b64}`;
-      last = `${m.name}: ${r.status} ${JSON.stringify(j?.errors || j).slice(0, 160)}`;
-      console.error("CLOUDFLARE IMAGE ERROR:", last);
-    } catch (e) {
-      last = `${m.name}: ${e.message}`;
-      console.error("CLOUDFLARE IMAGE EXCEPTION:", last);
-    }
-  }
-  throw new Error(last);
-}
-
 // short text job (prompt rewriting): small token budget so the big model never runs for minutes
 async function quickText(chat) {
   if (NVIDIA_KEY && !NVIDIA_KEY_LOOKS_FAKE) return (await streamNvidia(chat, { think: false, maxTokens: 300 })).reply;
   return generateWithVaeon(messagesToPrompt(chat), chat);
-}
-
-// call a NVIDIA genai (FLUX) endpoint. NVIDIA answers long jobs with 202 + NVCF-REQID: we then poll for the result
-// instead of holding one silent connection open (that is what died with "read ETIMEDOUT").
-const sleep = (ms) => new Promise((x) => setTimeout(x, ms));
-async function nvidiaImageCall(url, payload, ms) {
-  const t0 = Date.now();
-  const auth = { Authorization: `Bearer ${NVIDIA_KEY}`, Accept: "application/json" };
-  let lastErr;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (Date.now() - t0 > ms) break;
-    try {
-      let r = await timedFetch(url, {
-        method: "POST",
-        headers: { ...auth, "Content-Type": "application/json", "NVCF-POLL-SECONDS": "20" },
-        body: JSON.stringify(payload)
-      }, 45000);
-      let guard = 0;
-      while (r.status === 202 && guard++ < 120) {                       // still working -> poll
-        const id = r.headers.get("nvcf-reqid");
-        if (!id || Date.now() - t0 > ms) throw new Error("NVIDIA image job did not finish in time.");
-        await sleep(2500);
-        r = await timedFetch(`https://api.nvcf.nvidia.com/v2/nvcf/pexec/status/${id}`, { method: "GET", headers: auth }, 45000);
-      }
-      const j = await r.json().catch(() => ({}));
-      if (r.ok || ![429, 500, 502, 503, 504].includes(r.status)) return { r, j };
-      lastErr = { r, j };
-    } catch (e) {
-      console.warn(`NVIDIA image attempt ${attempt + 1} failed:`, e.message);
-      lastErr = { error: e };
-    }
-    await sleep(2500);
-  }
-  if (lastErr?.error) throw lastErr.error;
-  return lastErr;
-}
-
-// pull the picture out of whatever shape NVIDIA answered with
-function pickImage(j) {
-  const art = j?.artifacts?.[0];
-  const b64 = art?.base64 || j?.image || j?.b64_json || j?.data?.[0]?.b64_json;
-  const bad = art?.finishReason && art.finishReason !== "SUCCESS";
-  return { b64: bad ? "" : b64, reason: art?.finishReason };
 }
 
 // Flux works best with detailed English prompts: reuse your chat AI to translate/enrich Hindi/Hinglish
@@ -565,8 +521,7 @@ async function englishImagePrompt(raw) {
 
 app.post("/image", async (req, res) => {
   try {
-    const nvidiaOk = !!NVIDIA_KEY && !NVIDIA_KEY_LOOKS_FAKE;
-    if (!nvidiaOk && !(CF_ACCOUNT_ID && CF_API_TOKEN)) return res.status(501).json({ error: "no image provider configured" });
+    if (!HF_TOKEN) return res.status(501).json({ error: "Server par HF_TOKEN set nahi hai (Render > Environment mein daalo)." });
 
     const ip = String(req.headers["x-forwarded-for"] || req.ip || "x").split(",")[0].trim();
     if (imgLimited(ip)) return res.status(429).json({ error: "Too many images, try again later." });
@@ -575,61 +530,31 @@ app.post("/image", async (req, res) => {
     const size = req.body?.size;
     if (!prompt || typeof prompt !== "string") return res.status(400).json({ error: "Prompt is required." });
 
-    // ---- every free NVIDIA image model, one after another, until one works
-    const en = await englishImagePrompt(prompt.slice(0, 1500));
+    const en = (await englishImagePrompt(prompt.slice(0, 1500))).slice(0, 1500);
     const wide = size === "1536x1024", tall = size === "1024x1536";
     const W = wide ? 1344 : tall ? 768 : 1024, H = wide ? 768 : tall ? 1344 : 1024;
-    const ratio = wide ? "3:2" : tall ? "2:3" : "1:1";
-    const P = en.slice(0, 1500);
-    const base = "https://ai.api.nvidia.com/v1/genai/";
-    const MODELS = [
-      { name: "FLUX.1 schnell", url: base + "black-forest-labs/flux.1-schnell", body: { prompt: P, width: W, height: H, steps: 4 } },
-      { name: "FLUX.1 dev", url: base + "black-forest-labs/flux.1-dev", body: { prompt: P, mode: "base", width: W, height: H, steps: 30, cfg_scale: 3.5 } },
-      { name: "Stable Diffusion 3.5 Large", url: base + "stabilityai/stable-diffusion-3.5-large", body: { prompt: P, aspect_ratio: ratio, steps: 40, cfg_scale: 4.5 } },
-      { name: "SDXL Turbo", url: base + "stabilityai/sdxl-turbo", body: { text_prompts: [{ text: P, weight: 1 }], sampler: "K_EULER_ANCESTRAL", steps: 4, cfg_scale: 0 } },
-      { name: "SDXL", url: base + "stabilityai/stable-diffusion-xl", body: { text_prompts: [{ text: P, weight: 1 }], sampler: "K_DPM_2_ANCESTRAL", steps: 25, cfg_scale: 5 } }
-    ];
-    const tried = [];
-    for (const m of (nvidiaOk ? MODELS : [])) {
+
+    let lastErr = "";
+    for (const model of HF_MODELS) {
       try {
-        let body = { ...m.body }, r, j;
-        for (let fix = 0; fix < 4; fix++) {            // NVIDIA says which extra fields it does not allow -> drop them and retry
-          ({ r, j } = await nvidiaImageCall(m.url, body, 70000));
-          const bad = r.status === 422 && Array.isArray(j?.detail) ? j.detail.filter((d) => d?.type === "extra_forbidden").map((d) => d?.loc?.[1]).filter(Boolean) : [];
-          if (!bad.length) break;
-          bad.forEach((k) => delete body[k]);
-        }
-        const { b64 } = pickImage(j);
-        if (r.ok && b64) {
-          console.log(`IMAGE OK with ${m.name}`);
-          return res.json({ engine: "VaeonAI Image", image: String(b64).startsWith("data:") ? b64 : `data:image/jpeg;base64,${b64}` });
-        }
-        const why = `${m.name}: ${r.status} ${JSON.stringify(j).slice(0, 160)}`;
-        tried.push(why); console.error("NVIDIA IMAGE ERROR:", why);
+        const image = await hfImage(model, en, W, H);
+        console.log(`IMAGE OK with ${model}`);
+        return res.json({ engine: "VaeonAI Image", image });
       } catch (e) {
-        tried.push(`${m.name}: ${e.message}`); console.error("NVIDIA IMAGE EXCEPTION:", m.name, e.message);
+        lastErr = e.message;
+        console.error("HF IMAGE ERROR:", e.message);
+        if (/token/i.test(e.message)) break;   // wrong token: other models will fail the same way
       }
     }
-    if (CF_ACCOUNT_ID && CF_API_TOKEN) {
-      try { const img = await cloudflareImage(en); console.log("IMAGE OK with Cloudflare"); return res.json({ engine: "VaeonAI Image", image: img }); }
-      catch (e) { tried.push(e.message); }
-    }
-    if (GEMINI_KEY) {
-      try { return res.json({ engine: "VaeonAI Image", image: await geminiImage(en) }); }
-      catch (e) { console.error("GEMINI IMAGE ERROR:", e.message); }
-    }
-    return res.status(502).json({ error: ("Koi bhi free image model abhi nahi chala. " + (tried[tried.length - 1] || "")).slice(0, 220) });
+    return res.status(502).json({ error: ("Image nahi ban payi. " + lastErr).slice(0, 220) });
   } catch (error) {
     console.error("IMAGE ERROR:", error);
     const slow = /ETIMEDOUT|ECONN|ENOTFOUND|timed out|timeout|abort/i.test(String(error?.message) + String(error?.code));
-    return res.status(slow ? 504 : 500).json({ error: slow ? "NVIDIA ka image server jawab nahi de raha (timeout). Thodi der baad dobara try karo." : "Image generation failed." });
+    return res.status(slow ? 504 : 500).json({ error: slow ? "Image server jawab nahi de raha (timeout). Thodi der baad dobara try karo." : "Image generation failed." });
   }
 });
 
 // ================= IMAGE EDIT (photo + instruction -> edited photo) =================
-// NVIDIA_API_KEY set -> FLUX.1 Kontext (best effort, free tier)
-const IMG_KONTEXT_URL = "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.1-kontext-dev";
-
 async function englishEditInstruction(raw) {
   try {
     const chat = [
@@ -699,6 +624,15 @@ app.get("/p/:id", (req, res) => {
   const file = `${PUB_DIR}/${id}.html`;
   if (!id || !fs.existsSync(file)) return res.status(404).send("Page not found.");
   res.type("html").send(fs.readFileSync(file, "utf8"));
+});
+
+// ================= CONNECTORS DIRECTORY (browse list) =================
+// Put a connectors.json (array of {n,s,l,d,c,i,t,w}) next to server.js and the app's Browse connectors screen lists all of them.
+app.get("/connectors.json", (req, res) => {
+  try {
+    if (!fs.existsSync("connectors.json")) return res.json([]);
+    res.type("json").send(fs.readFileSync("connectors.json", "utf8"));
+  } catch { res.json([]); }
 });
 
 // ================= START =================
