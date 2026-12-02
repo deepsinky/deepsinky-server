@@ -569,13 +569,23 @@ app.post("/image-edit", async (req, res) => {
     if (!image || typeof image !== "string" || !image.startsWith("data:image/")) return res.status(400).json({ error: "Photo is required." });
 
     const instruction = await englishEditInstruction(prompt.slice(0, 600));
-    const { r, j } = await nvidiaImageCall(IMG_KONTEXT_URL, {
-      prompt: instruction,
-      image,
-      aspect_ratio: "match_input_image",
-      steps: 30,
-      cfg_scale: 3.5,
-    }, 150000);
+    // NVIDIA is picky about how the photo is labelled; try a few spellings if it answers 422 about the image
+    const m = image.match(/^data:image\/[a-z+.-]+;base64,(.*)$/is);
+    const raw = m ? m[1] : "";
+    const variants = [image, `data:image/png;base64,${raw}`, `data:image/jpeg;base64,${raw}`, `data:image/jpg;base64,${raw}`, raw]
+      .filter((v, k, a) => v && a.indexOf(v) === k);
+    let r, j;
+    for (const img of variants) {
+      ({ r, j } = await nvidiaImageCall(IMG_KONTEXT_URL, {
+        prompt: instruction,
+        image: img,
+        aspect_ratio: "match_input_image",
+        steps: 30,
+        cfg_scale: 3.5
+      }, 150000));
+      if (r.ok || r.status !== 422 || !/image|example_id|base64/i.test(JSON.stringify(j))) break;
+      console.warn("NVIDIA EDIT 422 with this image format, trying next:", JSON.stringify(j).slice(0, 160));
+    }
     const { b64, reason } = pickImage(j);
     if (!r.ok || !b64) {
       console.error("NVIDIA EDIT ERROR:", r.status, JSON.stringify(j).slice(0, 300));
