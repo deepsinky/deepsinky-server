@@ -542,26 +542,46 @@ app.post("/image", async (req, res) => {
     const size = req.body?.size;
     if (!prompt || typeof prompt !== "string") return res.status(400).json({ error: "Prompt is required." });
 
-    // ---- FLUX.1 schnell on NVIDIA (free with your NVIDIA key)
+    // ---- every free NVIDIA image model, one after another, until one works
     const en = await englishImagePrompt(prompt.slice(0, 1500));
     const wide = size === "1536x1024", tall = size === "1024x1536";
-    const { r, j } = await nvidiaImageCall(IMG_NVIDIA_URL, {
-      prompt: en.slice(0, 1500),
-      width: wide ? 1344 : tall ? 768 : 1024,
-      height: wide ? 768 : tall ? 1344 : 1024,
-      steps: 4
-    }, 90000);
-    const { b64 } = pickImage(j);
-    if ((!r.ok || !b64) && GEMINI_KEY) {
-      console.error("NVIDIA IMAGE ERROR (trying Gemini):", r.status, JSON.stringify(j).slice(0, 300));
+    const W = wide ? 1344 : tall ? 768 : 1024, H = wide ? 768 : tall ? 1344 : 1024;
+    const ratio = wide ? "3:2" : tall ? "2:3" : "1:1";
+    const P = en.slice(0, 1500);
+    const base = "https://ai.api.nvidia.com/v1/genai/";
+    const MODELS = [
+      { name: "FLUX.1 schnell", url: base + "black-forest-labs/flux.1-schnell", body: { prompt: P, width: W, height: H, steps: 4 } },
+      { name: "FLUX.1 dev", url: base + "black-forest-labs/flux.1-dev", body: { prompt: P, mode: "base", width: W, height: H, steps: 30, cfg_scale: 3.5 } },
+      { name: "Stable Diffusion 3.5 Large", url: base + "stabilityai/stable-diffusion-3.5-large", body: { prompt: P, aspect_ratio: ratio, steps: 40, cfg_scale: 4.5 } },
+      { name: "SDXL Turbo", url: base + "stabilityai/sdxl-turbo", body: { text_prompts: [{ text: P, weight: 1 }], sampler: "K_EULER_ANCESTRAL", steps: 4, cfg_scale: 0 } },
+      { name: "SDXL", url: base + "stabilityai/stable-diffusion-xl", body: { text_prompts: [{ text: P, weight: 1 }], sampler: "K_DPM_2_ANCESTRAL", steps: 25, cfg_scale: 5 } }
+    ];
+    const tried = [];
+    for (const m of MODELS) {
+      try {
+        let body = { ...m.body }, r, j;
+        for (let fix = 0; fix < 4; fix++) {            // NVIDIA says which extra fields it does not allow -> drop them and retry
+          ({ r, j } = await nvidiaImageCall(m.url, body, 70000));
+          const bad = r.status === 422 && Array.isArray(j?.detail) ? j.detail.filter((d) => d?.type === "extra_forbidden").map((d) => d?.loc?.[1]).filter(Boolean) : [];
+          if (!bad.length) break;
+          bad.forEach((k) => delete body[k]);
+        }
+        const { b64 } = pickImage(j);
+        if (r.ok && b64) {
+          console.log(`IMAGE OK with ${m.name}`);
+          return res.json({ engine: "VaeonAI Image", image: String(b64).startsWith("data:") ? b64 : `data:image/jpeg;base64,${b64}` });
+        }
+        const why = `${m.name}: ${r.status} ${JSON.stringify(j).slice(0, 160)}`;
+        tried.push(why); console.error("NVIDIA IMAGE ERROR:", why);
+      } catch (e) {
+        tried.push(`${m.name}: ${e.message}`); console.error("NVIDIA IMAGE EXCEPTION:", m.name, e.message);
+      }
+    }
+    if (GEMINI_KEY) {
       try { return res.json({ engine: "VaeonAI Image", image: await geminiImage(en) }); }
       catch (e) { console.error("GEMINI IMAGE ERROR:", e.message); }
     }
-    if (!r.ok || !b64) {
-      console.error("NVIDIA IMAGE ERROR:", r.status, JSON.stringify(j).slice(0, 300));
-      return res.status(502).json({ error: String(j?.detail || j?.error?.message || j?.message || j?.title || `Image failed (NVIDIA ${r.status}): ${JSON.stringify(j).slice(0, 140)}`).slice(0, 220) });
-    }
-    return res.json({ engine: "Flux schnell (NVIDIA)", image: String(b64).startsWith("data:") ? b64 : `data:image/jpeg;base64,${b64}` });
+    return res.status(502).json({ error: ("Koi bhi free image model abhi nahi chala. " + (tried[0] || "")).slice(0, 220) });
   } catch (error) {
     console.error("IMAGE ERROR:", error);
     const slow = /ETIMEDOUT|ECONN|ENOTFOUND|timed out|timeout|abort/i.test(String(error?.message) + String(error?.code));
@@ -594,7 +614,7 @@ async function englishEditInstruction(raw) {
 app.post("/image-edit", async (req, res) => {
   try {
     if (!GEMINI_KEY) {
-      return res.status(501).json({ error: "Photo edit abhi set nahi hai. Server par image-edit key daalni hai (owner ke liye: Render Environment mein GEMINI_API_KEY)." });
+      return res.status(501).json({ error: "Photo edit abhi available nahi hai. Image banana (text se) chal raha hai." });
     }
     const ip = String(req.headers["x-forwarded-for"] || req.ip || "x").split(",")[0].trim();
     if (imgLimited(ip)) return res.status(429).json({ error: "Too many images, try again later." });
@@ -610,6 +630,9 @@ app.post("/image-edit", async (req, res) => {
   } catch (error) {
     console.error("IMAGE EDIT ERROR:", error.message);
     const slow = /ETIMEDOUT|ECONN|ENOTFOUND|timed out|timeout|abort/i.test(String(error?.message) + String(error?.code));
+    if (/quota|billing|RESOURCE_EXHAUSTED|429/i.test(String(error?.message))) {
+      return res.status(503).json({ error: "Photo edit abhi available nahi hai (free limit khatam). Text se image banana chal raha hai." });
+    }
     return res.status(slow ? 504 : 502).json({ error: slow ? "Photo server jawab nahi de raha (timeout). Thodi der baad dobara try karo." : String(error.message || "Photo edit failed.").slice(0, 220) });
   }
 });
