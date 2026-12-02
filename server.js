@@ -198,6 +198,7 @@ async function generateWithNvidiaFull(chat, opts = {}) {
 async function generateWithNvidia(chat) {
   return (await generateWithNvidiaFull(chat, { think: false })).reply;
 }
+
 async function generateWithVaeon(prompt, chat) {
   if (NVIDIA_KEY) {
     try {
@@ -518,7 +519,6 @@ app.post("/image", async (req, res) => {
       prompt: en.slice(0, 1500),
       width: wide ? 1344 : tall ? 768 : 1024,
       height: wide ? 768 : tall ? 1344 : 1024,
-      seed: Math.floor(Math.random() * 1e9) + 1,
       steps: 4
     }, 90000);
     const { b64 } = pickImage(j);
@@ -575,7 +575,6 @@ app.post("/image-edit", async (req, res) => {
       aspect_ratio: "match_input_image",
       steps: 30,
       cfg_scale: 3.5,
-      seed: Math.floor(Math.random() * 1e9) + 1
     }, 150000);
     const { b64, reason } = pickImage(j);
     if (!r.ok || !b64) {
