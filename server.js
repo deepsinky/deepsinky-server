@@ -319,7 +319,7 @@ app.get("/diag", async (req, res) => {
     try { out.nvidia = { ok: true, reply: await generateWithNvidia(chat) }; }
     catch (e) { out.nvidia = { ok: false, error: String(e.message).slice(0, 300) }; }
   }
-  out.image = { engine: "pollinations", token_set: !!POLL_TOKEN, gap_ms: POLL_GAP_MS, queue_wait_ms: pollWait(), photo_edit_gemini_key_set: !!GEMINI_KEY };
+  out.image = { engine: "pollinations", mode: POLL_TOKEN ? "gen.pollinations.ai (key)" : "classic (no key, best-effort)", token_set: !!POLL_TOKEN, gap_ms: POLL_GAP_MS, queue_wait_ms: pollWait(), photo_edit_gemini_key_set: !!GEMINI_KEY };
   res.json(out);
 });
 
@@ -457,9 +457,12 @@ const sleep = (ms) => new Promise((x) => setTimeout(x, ms));
 // Free tier rules (Pollinations docs): no key, at most 768x768 pixels of area, ONE image at a time per IP and at least
 // ~45 s apart (otherwise HTTP 402 + Retry-After), small logo in the corner.
 // ALL your users reach Pollinations from this server's single IP, so their images wait in ONE line here.
-// Optional Render env: POLLINATIONS_TOKEN = key from https://enter.pollinations.ai (sent as Bearer header, shorter gap)
-//                      POLLINATIONS_GAP_MS, POLLINATIONS_MAX_WAIT_MS, POLLINATIONS_MODEL, POLLINATIONS_BASE
+// The keyless "Classic" endpoint is best-effort (no uptime promise): it can answer 503 when Pollinations is overloaded, so 5xx is retried.
+// The reliable way is a free key: Render env POLLINATIONS_TOKEN = key from https://enter.pollinations.ai/keys (GitHub sign-in).
+// With a key the request goes to gen.pollinations.ai/image/... with an Authorization Bearer header and the gap is only 3 s.
+// Other optional env: POLLINATIONS_GAP_MS, POLLINATIONS_MAX_WAIT_MS, POLLINATIONS_MODEL, POLLINATIONS_BASE, POLLINATIONS_GEN_BASE
 const POLL_BASE = (process.env.POLLINATIONS_BASE || "https://image.pollinations.ai/prompt").trim().replace(/\/+$/, "");
+const POLL_GEN_BASE = (process.env.POLLINATIONS_GEN_BASE || "https://gen.pollinations.ai").trim().replace(/\/+$/, "");
 const POLL_TOKEN = (process.env.POLLINATIONS_TOKEN || "").trim();
 const POLL_MODEL = (process.env.POLLINATIONS_MODEL || "").trim();
 const POLL_GAP_MS = Number(process.env.POLLINATIONS_GAP_MS || (POLL_TOKEN ? 3000 : 46000));
@@ -482,11 +485,15 @@ async function pollinationsImage(prompt, W, H) {
   pollNext = start + POLL_GAP_MS;                      // reserve my place in the line
   if (start > now) await sleep(start - now);
   const headers = { Accept: "image/*", ...(POLL_TOKEN ? { Authorization: `Bearer ${POLL_TOKEN}` } : {}) };
+  const base = POLL_TOKEN ? `${POLL_GEN_BASE}/image` : POLL_BASE;      // key -> gen.pollinations.ai, no key -> classic endpoint
+  const t0 = Date.now();
   let last = "Pollinations image failed";
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const seed = Math.floor(Math.random() * 1e9);
-    const url = `${POLL_BASE}/${encodeURIComponent(prompt.slice(0, 700))}?width=${w}&height=${h}&seed=${seed}` + (POLL_MODEL ? `&model=${encodeURIComponent(POLL_MODEL)}` : "");
-    const r = await timedFetch(url, { headers }, 100000);
+    const url = `${base}/${encodeURIComponent(prompt.slice(0, 700))}?width=${w}&height=${h}&seed=${seed}` + (POLL_MODEL ? `&model=${encodeURIComponent(POLL_MODEL)}` : "");
+    let r;
+    try { r = await timedFetch(url, { headers }, 100000); }
+    catch (e) { last = `Pollinations: ${e.message}`; if (attempt < 2 && Date.now() - t0 < 60000) { await sleep(4000); continue; } throw e; }
     const type = String(r.headers.get("content-type") || "");
     if (r.ok && type.startsWith("image/")) {
       return `data:${type.split(";")[0]};base64,${Buffer.from(await r.arrayBuffer()).toString("base64")}`;
@@ -500,6 +507,12 @@ async function pollinationsImage(prompt, W, H) {
         continue;
       }
       throw pollBusy((ra || 45) * 1000);
+    }
+    if (r.status === 401 || r.status === 403) throw new Error("Pollinations key galat hai ya permission nahi hai (Render mein POLLINATIONS_TOKEN check karo).");
+    if (r.status >= 500) {                               // Pollinations overloaded: wait a little and try again
+      if (attempt < 2 && Date.now() - t0 < 60000) { await sleep(attempt === 0 ? 6000 : 12000); continue; }
+      throw new Error(POLL_TOKEN ? `Pollinations abhi overloaded hai (${r.status}). Thodi der baad Try again dabao.`
+                                 : `Pollinations ka free (bina key) server abhi overloaded hai (${r.status}). 1 minute baad Try again dabao, ya POLLINATIONS_TOKEN lagao.`);
     }
     break;
   }
@@ -590,7 +603,7 @@ app.post("/image", async (req, res) => {
     console.error("IMAGE ERROR:", error.message);
     if (error.status === 429) return send({ error: error.message }, 429);
     const slow = /ETIMEDOUT|ECONN|ENOTFOUND|timed out|timeout|abort/i.test(String(error?.message) + String(error?.code));
-    return send({ error: slow ? "Image server jawab nahi de raha (timeout). Thodi der baad dobara try karo." : ("Image nahi ban payi. " + error.message).slice(0, 220) }, slow ? 504 : 502);
+    return send({ error: slow ? "Image server jawab nahi de raha (timeout). Thodi der baad dobara try karo." : String(error.message || "Image generation failed.").slice(0, 220) }, slow ? 504 : 502);
   }
 });
 
