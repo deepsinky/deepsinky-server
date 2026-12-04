@@ -56,7 +56,7 @@ app.get("/", (req, res) => {
     engine: VAEON_ENGINE_URL,
     engine_set: ENGINE_SET,
     nvidia_key_set: !!NVIDIA_KEY,
-    hf_token_set: !!HF_TOKEN
+    image_engine: "pollinations"
   });
 });
 
@@ -258,6 +258,11 @@ Behavior:
 - For mathematics, show the reasoning clearly.
 - For science, distinguish established facts from uncertainty.
 - Never invent information.
+- Read the whole message and the whole conversation before answering; resolve "it/that/the second one" from earlier turns.
+- Notice tone, emotion, sarcasm and implied meaning, and answer the feeling as well as the words.
+- When a message has several rules (format, length, language, do/don't), obey every one and check them before sending.
+- For long documents: read all of it, summarize by section, extract exactly what was asked (say "not found" instead of guessing), and compare documents side by side.
+- For code: explain what it does, find errors with the exact line, and give the fix.
 - If information is uncertain, say so.
 - Use headings, lists and examples when useful.
 - Keep responses readable on mobile.
@@ -286,12 +291,24 @@ function messagesToPrompt(messages) {
     .join("\n\n");
 }
 
+// How much of the conversation the AI sees. Was the last 30 messages only, so long chats lost their early context.
+const HISTORY_MAX = Number(process.env.HISTORY_MAX || 80);          // newest N messages
+const HISTORY_CHARS = Number(process.env.HISTORY_CHARS || 300000);  // and at most this many characters (same budget the app uses)
 function cleanHistory(history) {
   if (!Array.isArray(history)) return [];
-  return history
+  const msgs = history
     .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim())
-    .slice(-30)
+    .slice(-HISTORY_MAX)
     .map((m) => ({ role: m.role, content: m.content }));
+  let used = 0, start = msgs.length;
+  for (let i = msgs.length - 1; i >= 0; i--) {   // keep the newest messages that fit the budget
+    used += msgs[i].content.length;
+    if (used > HISTORY_CHARS && start < msgs.length) break;
+    start = i;
+  }
+  const out = msgs.slice(start);
+  while (out.length && out[0].role !== "user") out.shift();   // a chat must start with the user
+  return out;
 }
 
 // ================= DIAGNOSE (open /diag in a browser) =================
@@ -302,10 +319,7 @@ app.get("/diag", async (req, res) => {
     try { out.nvidia = { ok: true, reply: await generateWithNvidia(chat) }; }
     catch (e) { out.nvidia = { ok: false, error: String(e.message).slice(0, 300) }; }
   }
-  out.image = {
-    nvidia_image_enabled: NVIDIA_IMAGE_OK(), nvidia_image_models: NVIDIA_IMAGE_MODELS,
-    huggingface_token_set: !!HF_TOKEN, hf_models: HF_MODELS, photo_edit_gemini_key_set: !!GEMINI_KEY
-  };
+  out.image = { engine: "pollinations", token_set: !!POLL_TOKEN, gap_ms: POLL_GAP_MS, queue_wait_ms: pollWait(), photo_edit_gemini_key_set: !!GEMINI_KEY };
   res.json(out);
 });
 
@@ -421,13 +435,7 @@ app.get("/v1/models", (req, res) => {
   res.json({ object: "list", data: [{ id: VAEON_MODEL, object: "model", owned_by: "VaeonAI" }] });
 });
 
-// ================= IMAGE (NVIDIA FLUX first, Hugging Face fallback) =================
-// NVIDIA: uses the same NVIDIA_API_KEY as chat, nothing extra to set.
-// Hugging Face (optional fallback) - Render env: HF_TOKEN = hf_xxxxxxxx  (free token: https://huggingface.co/settings/tokens, "Make calls to Inference Providers")
-const HF_TOKEN = (process.env.HF_TOKEN || process.env.HUGGINGFACE_TOKEN || "").trim();
-const HF_MODELS = (process.env.HF_IMAGE_MODELS || "black-forest-labs/FLUX.1-schnell,stabilityai/stable-diffusion-xl-base-1.0")
-  .split(",").map((x) => x.trim()).filter(Boolean);
-const HF_BASE = "https://router.huggingface.co/hf-inference/models/";
+// ================= IMAGE (Pollinations only - free, no key) =================
 
 const imgHits = new Map();   // tiny per-IP limiter so nobody burns your quota
 function imgLimited(ip) {
@@ -445,71 +453,57 @@ function timedFetch(url, opts, ms) {
 }
 const sleep = (ms) => new Promise((x) => setTimeout(x, ms));
 
-async function hfImage(model, prompt, W, H) {
-  const fast = /schnell|turbo|lightning/i.test(model);
-  const body = {
-    inputs: prompt,
-    parameters: { width: W, height: H, num_inference_steps: fast ? 4 : 25 }
-  };
-  let last = "Hugging Face image failed";
+// ---------------------- POLLINATIONS (the only image engine) ----------------------
+// Free tier rules (Pollinations docs): no key, at most 768x768 pixels of area, ONE image at a time per IP and at least
+// ~45 s apart (otherwise HTTP 402 + Retry-After), small logo in the corner.
+// ALL your users reach Pollinations from this server's single IP, so their images wait in ONE line here.
+// Optional Render env: POLLINATIONS_TOKEN = key from https://enter.pollinations.ai (sent as Bearer header, shorter gap)
+//                      POLLINATIONS_GAP_MS, POLLINATIONS_MAX_WAIT_MS, POLLINATIONS_MODEL, POLLINATIONS_BASE
+const POLL_BASE = (process.env.POLLINATIONS_BASE || "https://image.pollinations.ai/prompt").trim().replace(/\/+$/, "");
+const POLL_TOKEN = (process.env.POLLINATIONS_TOKEN || "").trim();
+const POLL_MODEL = (process.env.POLLINATIONS_MODEL || "").trim();
+const POLL_GAP_MS = Number(process.env.POLLINATIONS_GAP_MS || (POLL_TOKEN ? 3000 : 46000));
+const POLL_MAX_WAIT_MS = Number(process.env.POLLINATIONS_MAX_WAIT_MS || 80000);   // a longer line than this = "busy, try later"
+let pollNext = 0;                                                                  // earliest time the next image may start
+const pollWait = () => Math.max(0, pollNext - Date.now());
+const pollBusy = (ms) => Object.assign(new Error(`Image server abhi busy hai (free limit: ek image ~45 second mein). ${Math.max(5, Math.ceil(ms / 1000))} second baad dobara try karo.`), { status: 429 });
+
+// free tier allows 768x768 pixels of area at most: keep the shape, shrink to fit (multiples of 16)
+function pollSize(W, H) {
+  const k = Math.min(1, Math.sqrt((768 * 768) / (W * H)));
+  const r = (v) => Math.max(256, Math.floor((v * k) / 16) * 16);
+  return [r(W), r(H)];
+}
+
+async function pollinationsImage(prompt, W, H) {
+  const [w, h] = pollSize(W, H);
+  const now = Date.now(), start = Math.max(now, pollNext);
+  if (start - now > POLL_MAX_WAIT_MS) throw pollBusy(start - now);
+  pollNext = start + POLL_GAP_MS;                      // reserve my place in the line
+  if (start > now) await sleep(start - now);
+  const headers = { Accept: "image/*", ...(POLL_TOKEN ? { Authorization: `Bearer ${POLL_TOKEN}` } : {}) };
+  let last = "Pollinations image failed";
   for (let attempt = 0; attempt < 2; attempt++) {
-    const r = await timedFetch(HF_BASE + model, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${HF_TOKEN}`, "Content-Type": "application/json", Accept: "image/png" },
-      body: JSON.stringify(body)
-    }, 90000);
+    const seed = Math.floor(Math.random() * 1e9);
+    const url = `${POLL_BASE}/${encodeURIComponent(prompt.slice(0, 700))}?width=${w}&height=${h}&seed=${seed}` + (POLL_MODEL ? `&model=${encodeURIComponent(POLL_MODEL)}` : "");
+    const r = await timedFetch(url, { headers }, 100000);
     const type = String(r.headers.get("content-type") || "");
     if (r.ok && type.startsWith("image/")) {
       return `data:${type.split(";")[0]};base64,${Buffer.from(await r.arrayBuffer()).toString("base64")}`;
     }
-    const j = await r.json().catch(() => ({}));
-    const msg = typeof j?.error === "string" ? j.error : j?.error?.message || j?.message || "";
-    last = `${model}: ${r.status} ${msg}`.slice(0, 200);
-    if (r.status === 401 || r.status === 403) throw new Error("Hugging Face token galat hai ya permission nahi hai (HF_TOKEN check karo).");
-    if (r.status === 503 && attempt === 0) { await sleep(Math.min(20000, (Number(j?.estimated_time) || 8) * 1000)); continue; }  // model is loading
+    last = `Pollinations: ${r.status}`;
+    if (r.status === 402 || r.status === 429) {         // limit hit: honour Retry-After once, then give up politely
+      const ra = Number(r.headers.get("retry-after")) || 0;
+      if (attempt === 0 && ra > 0 && ra <= 50) {
+        pollNext = Math.max(pollNext, Date.now() + ra * 1000 + 1000);
+        await sleep(ra * 1000 + 1000);
+        continue;
+      }
+      throw pollBusy((ra || 45) * 1000);
+    }
     break;
   }
   throw new Error(last);
-}
-
-// ---------------------- NVIDIA image (FLUX, same NVIDIA_API_KEY as chat) ----------------------
-// Free credits at build.nvidia.com. Render env (optional): NVIDIA_IMAGE_MODELS = comma list, tried in order.
-const NVIDIA_IMAGE_MODELS = (process.env.NVIDIA_IMAGE_MODELS || "black-forest-labs/flux.1-schnell")
-  .split(",").map((x) => x.trim()).filter(Boolean);
-const NVIDIA_GENAI_BASE = (process.env.NVIDIA_GENAI_BASE || "https://ai.api.nvidia.com/v1/genai").trim().replace(/\/+$/, "");
-const NVIDIA_IMAGE_OK = () => !!NVIDIA_KEY && !NVIDIA_KEY_LOOKS_FAKE;
-
-// the response shape differs a little between models, so accept every known one
-function pickNvidiaImage(j) {
-  const a = j?.artifacts?.[0];
-  const b64 = a?.base64 || a?.b64_json || j?.image || j?.base64 || j?.data?.[0]?.b64_json || j?.data?.[0]?.base64;
-  if (typeof b64 === "string" && b64.length > 100) return b64.replace(/^data:image\/[a-z+.-]+;base64,/i, "");
-  return "";
-}
-
-async function nvidiaImage(model, prompt, W, H) {
-  const fast = /schnell|turbo|lightning/i.test(model);
-  const body = { prompt, width: W, height: H, steps: fast ? 4 : 30, seed: Math.floor(Math.random() * 1e9) };
-  const r = await timedFetch(`${NVIDIA_GENAI_BASE}/${model}`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${NVIDIA_KEY}`, "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify(body)
-  }, 90000);
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    const msg = j?.detail || j?.title || j?.error?.message || j?.message || "";
-    const e = new Error(`NVIDIA ${model}: ${r.status} ${typeof msg === "string" ? msg : JSON.stringify(msg)}`.slice(0, 200));
-    e.status = r.status;
-    throw e;
-  }
-  const b64 = pickNvidiaImage(j);
-  if (!b64) {
-    const why = j?.artifacts?.[0]?.finishReason || j?.artifacts?.[0]?.finish_reason || j?.finish_reason || `keys: ${Object.keys(j || {}).join(",")}`;
-    throw new Error(`NVIDIA ${model}: image nahi mili (${why})`.slice(0, 200));
-  }
-  // FLUX on NVIDIA returns JPEG; sniff the first bytes so the data: URL type is right
-  const mime = b64.startsWith("iVBOR") ? "image/png" : b64.startsWith("/9j/") ? "image/jpeg" : b64.startsWith("UklGR") ? "image/webp" : "image/jpeg";
-  return `data:${mime};base64,${b64}`;
 }
 
 // ---------------------- GEMINI image (used ONLY for photo edit) ----------------------
@@ -564,58 +558,39 @@ async function englishImagePrompt(raw) {
 }
 
 app.post("/image", async (req, res) => {
+  // Pollinations is slow and shared, so keep the connection alive with a tiny space every 15s (JSON ignores leading spaces)
+  let hb = null;
+  const beat = () => {
+    if (!res.headersSent) { res.status(200); res.setHeader("Content-Type", "application/json; charset=utf-8"); res.flushHeaders?.(); }
+    res.write(" ");
+  };
+  const send = (obj, status = 200) => {
+    clearInterval(hb);
+    if (res.headersSent) return res.end(JSON.stringify(obj));
+    return res.status(status).json(obj);
+  };
   try {
-    if (!NVIDIA_IMAGE_OK() && !HF_TOKEN) {
-      return res.status(501).json({ error: "Image ke liye NVIDIA_API_KEY ya HF_TOKEN set karo (Render > Environment mein)." });
-    }
-
     const ip = String(req.headers["x-forwarded-for"] || req.ip || "x").split(",")[0].trim();
-    if (imgLimited(ip)) return res.status(429).json({ error: "Too many images, try again later." });
+    if (imgLimited(ip)) return send({ error: "Too many images, try again later." }, 429);
 
     const prompt = req.body?.prompt;
     const size = req.body?.size;
-    if (!prompt || typeof prompt !== "string") return res.status(400).json({ error: "Prompt is required." });
+    if (!prompt || typeof prompt !== "string") return send({ error: "Prompt is required." }, 400);
+    if (pollWait() > POLL_MAX_WAIT_MS) return send({ error: pollBusy(pollWait()).message }, 429);   // line is full: say so right away
 
+    hb = setInterval(beat, 15000);
     const en = (await englishImagePrompt(prompt.slice(0, 1500))).slice(0, 1500);
     const wide = size === "1536x1024", tall = size === "1024x1536";
     const W = wide ? 1344 : tall ? 768 : 1024, H = wide ? 768 : tall ? 1344 : 1024;
 
-    let lastErr = "";
-
-    // 1) NVIDIA FLUX (free credits, same key as chat)
-    if (NVIDIA_IMAGE_OK()) {
-      for (const model of NVIDIA_IMAGE_MODELS) {
-        try {
-          const image = await nvidiaImage(model, en, W, H);
-          console.log(`IMAGE OK with NVIDIA ${model}`);
-          return res.json({ engine: "VaeonAI Image", image });
-        } catch (e) {
-          lastErr = e.message;
-          console.error("NVIDIA IMAGE ERROR:", e.message);
-          if (e.status === 401 || e.status === 403) break;   // key has no image access: other NVIDIA models fail the same way
-        }
-      }
-    }
-
-    // 2) Hugging Face fallback (only if HF_TOKEN is set)
-    if (HF_TOKEN) {
-      for (const model of HF_MODELS) {
-        try {
-          const image = await hfImage(model, en, W, H);
-          console.log(`IMAGE OK with ${model}`);
-          return res.json({ engine: "VaeonAI Image", image });
-        } catch (e) {
-          lastErr = e.message;
-          console.error("HF IMAGE ERROR:", e.message);
-          if (/token/i.test(e.message)) break;   // wrong token: other models will fail the same way
-        }
-      }
-    }
-    return res.status(502).json({ error: ("Image nahi ban payi. " + lastErr).slice(0, 220) });
+    const image = await pollinationsImage(en, W, H);
+    console.log("IMAGE OK with Pollinations");
+    return send({ engine: "VaeonAI Image", image });
   } catch (error) {
-    console.error("IMAGE ERROR:", error);
+    console.error("IMAGE ERROR:", error.message);
+    if (error.status === 429) return send({ error: error.message }, 429);
     const slow = /ETIMEDOUT|ECONN|ENOTFOUND|timed out|timeout|abort/i.test(String(error?.message) + String(error?.code));
-    return res.status(slow ? 504 : 500).json({ error: slow ? "Image server jawab nahi de raha (timeout). Thodi der baad dobara try karo." : "Image generation failed." });
+    return send({ error: slow ? "Image server jawab nahi de raha (timeout). Thodi der baad dobara try karo." : ("Image nahi ban payi. " + error.message).slice(0, 220) }, slow ? 504 : 502);
   }
 });
 
