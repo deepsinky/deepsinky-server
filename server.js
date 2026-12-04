@@ -302,7 +302,10 @@ app.get("/diag", async (req, res) => {
     try { out.nvidia = { ok: true, reply: await generateWithNvidia(chat) }; }
     catch (e) { out.nvidia = { ok: false, error: String(e.message).slice(0, 300) }; }
   }
-  out.image = { huggingface_token_set: !!HF_TOKEN, models: HF_MODELS, photo_edit_gemini_key_set: !!GEMINI_KEY };
+  out.image = {
+    nvidia_image_enabled: NVIDIA_IMAGE_OK(), nvidia_image_models: NVIDIA_IMAGE_MODELS,
+    huggingface_token_set: !!HF_TOKEN, hf_models: HF_MODELS, photo_edit_gemini_key_set: !!GEMINI_KEY
+  };
   res.json(out);
 });
 
@@ -418,8 +421,9 @@ app.get("/v1/models", (req, res) => {
   res.json({ object: "list", data: [{ id: VAEON_MODEL, object: "model", owned_by: "VaeonAI" }] });
 });
 
-// ================= IMAGE (Hugging Face - free) =================
-// Render env: HF_TOKEN = hf_xxxxxxxx  (free token: https://huggingface.co/settings/tokens, "Make calls to Inference Providers")
+// ================= IMAGE (NVIDIA FLUX first, Hugging Face fallback) =================
+// NVIDIA: uses the same NVIDIA_API_KEY as chat, nothing extra to set.
+// Hugging Face (optional fallback) - Render env: HF_TOKEN = hf_xxxxxxxx  (free token: https://huggingface.co/settings/tokens, "Make calls to Inference Providers")
 const HF_TOKEN = (process.env.HF_TOKEN || process.env.HUGGINGFACE_TOKEN || "").trim();
 const HF_MODELS = (process.env.HF_IMAGE_MODELS || "black-forest-labs/FLUX.1-schnell,stabilityai/stable-diffusion-xl-base-1.0")
   .split(",").map((x) => x.trim()).filter(Boolean);
@@ -466,6 +470,46 @@ async function hfImage(model, prompt, W, H) {
     break;
   }
   throw new Error(last);
+}
+
+// ---------------------- NVIDIA image (FLUX, same NVIDIA_API_KEY as chat) ----------------------
+// Free credits at build.nvidia.com. Render env (optional): NVIDIA_IMAGE_MODELS = comma list, tried in order.
+const NVIDIA_IMAGE_MODELS = (process.env.NVIDIA_IMAGE_MODELS || "black-forest-labs/flux.1-schnell")
+  .split(",").map((x) => x.trim()).filter(Boolean);
+const NVIDIA_GENAI_BASE = (process.env.NVIDIA_GENAI_BASE || "https://ai.api.nvidia.com/v1/genai").trim().replace(/\/+$/, "");
+const NVIDIA_IMAGE_OK = () => !!NVIDIA_KEY && !NVIDIA_KEY_LOOKS_FAKE;
+
+// the response shape differs a little between models, so accept every known one
+function pickNvidiaImage(j) {
+  const a = j?.artifacts?.[0];
+  const b64 = a?.base64 || a?.b64_json || j?.image || j?.base64 || j?.data?.[0]?.b64_json || j?.data?.[0]?.base64;
+  if (typeof b64 === "string" && b64.length > 100) return b64.replace(/^data:image\/[a-z+.-]+;base64,/i, "");
+  return "";
+}
+
+async function nvidiaImage(model, prompt, W, H) {
+  const fast = /schnell|turbo|lightning/i.test(model);
+  const body = { prompt, width: W, height: H, steps: fast ? 4 : 30, seed: Math.floor(Math.random() * 1e9) };
+  const r = await timedFetch(`${NVIDIA_GENAI_BASE}/${model}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${NVIDIA_KEY}`, "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify(body)
+  }, 90000);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const msg = j?.detail || j?.title || j?.error?.message || j?.message || "";
+    const e = new Error(`NVIDIA ${model}: ${r.status} ${typeof msg === "string" ? msg : JSON.stringify(msg)}`.slice(0, 200));
+    e.status = r.status;
+    throw e;
+  }
+  const b64 = pickNvidiaImage(j);
+  if (!b64) {
+    const why = j?.artifacts?.[0]?.finishReason || j?.artifacts?.[0]?.finish_reason || j?.finish_reason || `keys: ${Object.keys(j || {}).join(",")}`;
+    throw new Error(`NVIDIA ${model}: image nahi mili (${why})`.slice(0, 200));
+  }
+  // FLUX on NVIDIA returns JPEG; sniff the first bytes so the data: URL type is right
+  const mime = b64.startsWith("iVBOR") ? "image/png" : b64.startsWith("/9j/") ? "image/jpeg" : b64.startsWith("UklGR") ? "image/webp" : "image/jpeg";
+  return `data:${mime};base64,${b64}`;
 }
 
 // ---------------------- GEMINI image (used ONLY for photo edit) ----------------------
@@ -521,7 +565,9 @@ async function englishImagePrompt(raw) {
 
 app.post("/image", async (req, res) => {
   try {
-    if (!HF_TOKEN) return res.status(501).json({ error: "Server par HF_TOKEN set nahi hai (Render > Environment mein daalo)." });
+    if (!NVIDIA_IMAGE_OK() && !HF_TOKEN) {
+      return res.status(501).json({ error: "Image ke liye NVIDIA_API_KEY ya HF_TOKEN set karo (Render > Environment mein)." });
+    }
 
     const ip = String(req.headers["x-forwarded-for"] || req.ip || "x").split(",")[0].trim();
     if (imgLimited(ip)) return res.status(429).json({ error: "Too many images, try again later." });
@@ -535,15 +581,34 @@ app.post("/image", async (req, res) => {
     const W = wide ? 1344 : tall ? 768 : 1024, H = wide ? 768 : tall ? 1344 : 1024;
 
     let lastErr = "";
-    for (const model of HF_MODELS) {
-      try {
-        const image = await hfImage(model, en, W, H);
-        console.log(`IMAGE OK with ${model}`);
-        return res.json({ engine: "VaeonAI Image", image });
-      } catch (e) {
-        lastErr = e.message;
-        console.error("HF IMAGE ERROR:", e.message);
-        if (/token/i.test(e.message)) break;   // wrong token: other models will fail the same way
+
+    // 1) NVIDIA FLUX (free credits, same key as chat)
+    if (NVIDIA_IMAGE_OK()) {
+      for (const model of NVIDIA_IMAGE_MODELS) {
+        try {
+          const image = await nvidiaImage(model, en, W, H);
+          console.log(`IMAGE OK with NVIDIA ${model}`);
+          return res.json({ engine: "VaeonAI Image", image });
+        } catch (e) {
+          lastErr = e.message;
+          console.error("NVIDIA IMAGE ERROR:", e.message);
+          if (e.status === 401 || e.status === 403) break;   // key has no image access: other NVIDIA models fail the same way
+        }
+      }
+    }
+
+    // 2) Hugging Face fallback (only if HF_TOKEN is set)
+    if (HF_TOKEN) {
+      for (const model of HF_MODELS) {
+        try {
+          const image = await hfImage(model, en, W, H);
+          console.log(`IMAGE OK with ${model}`);
+          return res.json({ engine: "VaeonAI Image", image });
+        } catch (e) {
+          lastErr = e.message;
+          console.error("HF IMAGE ERROR:", e.message);
+          if (/token/i.test(e.message)) break;   // wrong token: other models will fail the same way
+        }
       }
     }
     return res.status(502).json({ error: ("Image nahi ban payi. " + lastErr).slice(0, 220) });
