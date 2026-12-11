@@ -12,6 +12,9 @@ const VAEON_MODEL = "VAEON-X3 Ultra";
 const VAEON_ENGINE_URL = process.env.VAEON_ENGINE_URL || "http://127.0.0.1:8001/generate";
 const KEY_FILE = ".vaeonai_keys.json";
 
+// Omnix 2.1 tabhi chalu hoga jab Render par OMNIX_MODEL set ho (NVIDIA ka model id)
+const OMNIX_MODEL = (process.env.OMNIX_MODEL || "").trim();
+
 // ================= MIDDLEWARE =================
 app.use(cors());
 app.use(express.json({ limit: "100mb" })); // app can send images/files
@@ -105,7 +108,7 @@ const NVIDIA_IDLE_MS = Number(process.env.NVIDIA_IDLE_MS || 90000);    // abort 
 // Default OFF (the app already does its own plan/check/repair loop). Set THINK_HEAVY=1 on Render to turn it back on.
 const THINK_HEAVY = process.env.THINK_HEAVY === "1";
 
-async function streamNvidia(chat, { think = false, maxTokens = MAX_TOKENS } = {}) {
+async function streamNvidia(chat, { think = false, maxTokens = MAX_TOKENS, model = "" } = {}) {
   if (NVIDIA_KEY_LOOKS_FAKE) throw new Error("NVIDIA_API_KEY on Render is still the placeholder. Paste your real key (nvapi-...) from build.nvidia.com.");
   const ctrl = new AbortController();
   let idle;
@@ -123,7 +126,7 @@ async function streamNvidia(chat, { think = false, maxTokens = MAX_TOKENS } = {}
   };
   try {
     const body = {
-      model: NVIDIA_MODEL,
+      model: model || NVIDIA_MODEL,
       messages: chat,
       temperature: think ? 0.6 : 0.7,
       max_tokens: maxTokens,
@@ -323,6 +326,47 @@ app.get("/diag", async (req, res) => {
   res.json(out);
 });
 
+// App yahan se poochta hai ki kaunse extra model chalu hain
+app.get("/models/app", (req, res) => {
+  res.json({ omnix: !!(OMNIX_MODEL && NVIDIA_KEY && !NVIDIA_KEY_LOOKS_FAKE) });
+});
+
+// ================= CODE: tez model =================
+// Websites/apps ke liye chhota tez model. Quality kam lage to Render par CODE_MODEL badlein.
+const CODE_MODEL = (process.env.CODE_MODEL || "nvidia/nemotron-3.5-lightning-30b-a3b").trim();
+const BUILD = /<!doctype|<html|index\.html|single-file|\b(html|website|web ?page|landing page|portfolio|web app)\b|वेबसाइट|\b(app|game)\b.{0,40}\b(banao|bana do|banado|create|build|make)\b|\b(banao|create|build|make)\b.{0,40}\b(app|game)\b/i;
+
+// ================= THINKING LEVEL (kab kitna sochna hai) =================
+const CORRECTION = /(galat|ghalat|wrong|incorrect|mistake|not working|doesn'?t work|(kaam|chal|ho) ?nahi|nahi (chal|hua|ho raha)|theek karo|thik karo|sahi karo|fix (it|this)|गलत|ठीक करो|नहीं चल)/i;
+const HARD = /\b(why|kyu|kyun|kaise kaam|prove|solve|calculate|compare|plan|design|debug|error|bug|strategy|decide|difference|architecture|samjhao|explain)\b|क्यों|समझाओ|\d\s*[-+*\/^=]\s*\d/i;
+
+function thinkingLevel(message, history) {
+  const answered = history.some((m) => m.role === "assistant");
+  if (answered && message.length < 600 && CORRECTION.test(message)) return "fix";
+  if (message.length > 500 || HARD.test(message)) return "deep";
+  return message.length > 80 ? "think" : "quick";
+}
+
+const FIX_RULES = `The user says your earlier answer was wrong or did not work.
+1. Find the exact mistake in your earlier answer and its real cause. If it was actually correct, say so politely and show why.
+2. Tell the user the cause in one or two short lines, then give the corrected answer. Do not repeat the same approach if it failed.
+3. As the very last line write: LESSON: <one short general rule that prevents this mistake next time>`;
+
+// jawab bhejne se pehle ek baar khud jaanchna
+async function selfCheck(chat, draft, model) {
+  try {
+    const review = await generateWithNvidiaFull([...chat,
+      { role: "assistant", content: draft.reply },
+      { role: "user", content: "Silently check your last answer for factual, logical, calculation and code errors and missed instructions. If it is fully correct reply with exactly: OK. Otherwise reply with only the corrected full answer, same language, without mentioning this check." }
+    ], { think: true, model });
+    const text = review.reply.trim();
+    return /^ok\b[.!]?$/i.test(text) || text.length < 2 ? draft : { ...draft, reply: text, finish: review.finish };
+  } catch (error) {
+    console.warn("Self-check skipped:", error.message);
+    return draft;
+  }
+}
+
 // ================= VAEONAI CHAT =================
 app.post("/chat", async (req, res) => {
   // Long replies: send a tiny space every 15s so Render/Cloudflare never closes an "idle" connection.
@@ -346,6 +390,11 @@ app.post("/chat", async (req, res) => {
 
     console.log("USER:", message.slice(0, 200));
 
+    const omnix = req.body?.model === "omnix-2.1";
+    if (omnix && !(OMNIX_MODEL && NVIDIA_KEY)) {
+      return send({ error: "Omnix 2.1 abhi server par chalu nahi hai.", reply: "" }, 503);
+    }
+
     const history = cleanHistory(req.body?.history);
     const extraSystem = typeof req.body?.system === "string" ? req.body.system.slice(0, 4000) : "";
     const useSearch = req.body?.web_search !== false;
@@ -354,19 +403,36 @@ app.post("/chat", async (req, res) => {
     hb = setInterval(beat, 15000);
 
     const searchContext = useSearch ? await getSearchContext(message.slice(0, 500)) : "";
-    const systemText = buildSystemPrompt(searchContext) + (extraSystem ? `\n\n${extraSystem}` : "");
+    const basePrompt = buildSystemPrompt(searchContext);
+    const systemText = (omnix ? basePrompt.replaceAll("VAEON-X3 Ultra", "Omnix 2.1") : basePrompt) + (extraSystem ? `\n\n${extraSystem}` : "");
+
+    // websites/apps wale heavy kaam ka apna check-repair loop app mein hai
+    const code = heavy || BUILD.test(message);   // code par extra thinking/jaanch nahi: app khud check-repair karta hai
+    const level = code ? "heavy" : thinkingLevel(message, history);
+    const think = code ? THINK_HEAVY : level !== "quick";
+    const lessons = (Array.isArray(req.body?.lessons) ? req.body.lessons : [])
+      .filter((x) => typeof x === "string").slice(-20).map((x) => "- " + x.slice(0, 200));
+    const guidance = (lessons.length ? `\n\nLessons from your earlier mistakes with this user (follow when relevant):\n${lessons.join("\n")}` : "")
+      + (level === "fix" ? `\n\n${FIX_RULES}` : "");
 
     const prompt = `${systemText}\n\n${messagesToPrompt([...history, { role: "user", content: message }])}\n\nA:\n`;
 
     const chat = [
-      { role: "system", content: systemText },
+      { role: "system", content: systemText + guidance },
       ...history,
       { role: "user", content: message }
     ];
 
     let out = null;
-    if (NVIDIA_KEY) {
-      try { out = await generateWithNvidiaFull(chat, { think: heavy && THINK_HEAVY }); }
+    if (omnix) {
+      // koi chupa fallback nahi: Omnix fail ho to error hi dikhe
+      out = await generateWithNvidiaFull(chat, { think, model: OMNIX_MODEL });
+    } else if (NVIDIA_KEY && code) {
+      try { out = await generateWithNvidiaFull(chat, { think, model: CODE_MODEL }); }
+      catch (error) { console.warn("Code model failed, main model use ho raha hai:", error.message); }
+    }
+    if (!out && !omnix && NVIDIA_KEY) {
+      try { out = await generateWithNvidiaFull(chat, { think }); }
       catch (error) {
         console.error("NVIDIA failed:", error.message);
         if (heavy || !ENGINE_SET) throw error;   // no weak fallback: show the real error
@@ -374,8 +440,17 @@ app.post("/chat", async (req, res) => {
     }
     if (!out) out = { reply: await generateWithVaeon(prompt, chat), reasoning: "", finish: "" };
 
-    console.log("AI:", out.reply.slice(0, 200));
-    return send({ model: VAEON_MODEL, reply: out.reply, reasoning: out.reasoning || "", finish: out.finish || "" });
+    if (NVIDIA_KEY && (level === "deep" || level === "fix")) {
+      out = await selfCheck(chat, out, omnix ? OMNIX_MODEL : "");
+    }
+
+    let lesson = "";
+    if (level === "fix") {
+      out.reply = out.reply.replace(/\n*^\**LESSON:\**\s*(.+)$/im, (_, t) => { lesson = t.trim().slice(0, 200); return ""; }).trim();
+    }
+
+    console.log("AI:", level, out.reply.slice(0, 200));
+    return send({ model: omnix ? "Omnix 2.1" : VAEON_MODEL, reply: out.reply, reasoning: out.reasoning || "", finish: out.finish || "", level, lesson });
   } catch (error) {
     console.error("VAEON CHAT ERROR:", error);
     // "error" is shown by the app so you can see the real cause
